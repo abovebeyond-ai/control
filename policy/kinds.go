@@ -130,7 +130,7 @@ var Builtin = Kinds{
 	// A research brief for the Gentells desk; only an editor approves, in the Studio.
 	"studio.research_draft": {Adapter: SystemAdapter, On: []string{"observatory:pipeline"}, Radius: "B2", Why: "one brief for review; an editor approves or dismisses it", Place: "Writes to a live system", Words: "set out a research brief for the Gentells desk, ready for review; an editor approves it in the Studio",
 		Schema: Schema{Required: map[string]string{"title": "string", "description": "string"}, Optional: map[string]string{"context": "string", "sources": "records", "status": "string"}}},
-	"observatory.trend_edit": {Adapter: SystemAdapter, On: []string{"observatory:pipeline"}, Radius: "B2", Why: "rewrites one trend's text; the text before is kept, one step undoes it", Place: "Writes to a live system", Words: "rewrite one trend's headline or reading, undone in one step",
+	"observatory.trend_edit": {Adapter: SystemAdapter, On: []string{"observatory:pipeline"}, Radius: "B2", Why: "rewrites one trend's text or regions; the value before is kept, one step undoes it", Place: "Writes to a live system", Words: "rewrite one trend's headline, reading or regions, undone in one step",
 		Schema: Schema{Required: map[string]string{"trend": "string", "field": "string", "text": "string"}, Optional: map[string]string{}}},
 	"observatory.trend_site": {Adapter: SystemAdapter, On: []string{"observatory:pipeline"}, Radius: "B2", Why: "puts one trend on the site or takes it off; deciding again reverses it", Place: "Writes to a live system", Words: "put one trend on gentells.com or take it off",
 		Schema: Schema{Required: map[string]string{"trend": "string", "action": "string"}, Optional: map[string]string{}}},
