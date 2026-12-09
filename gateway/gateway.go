@@ -418,7 +418,7 @@ func (g *Gateway) SubmitWith(run string, action policy.Action, principal string,
 	for k, v := range extension {
 		merged[k] = v
 	}
-	var capReason string
+	var capReason, spendID, spendAct string
 	pol := g.cfg.Policy
 	if key := g.cfg.Policy.Grant.PrincipalKey; key != "" || len(g.cfg.Policy.Grant.PrincipalKeys) > 0 {
 		switch {
@@ -460,7 +460,11 @@ func (g *Gateway) SubmitWith(run string, action policy.Action, principal string,
 				}
 				task["working_set"] = map[string]any{"jti": ws.ID, "iss": ws.Issuer}
 			}
-			if g.cfg.Revoked != nil && p.ID != "" {
+			if g.cfg.Revoked != nil {
+				if p.ID == "" {
+					capReason = "the capability has no jti"
+					break
+				}
 				if since, ended := g.cfg.Revoked(p.ID); ended {
 					capReason = "the owner ended this capability at " + since + ", before it expired"
 					break
@@ -479,8 +483,12 @@ func (g *Gateway) SubmitWith(run string, action policy.Action, principal string,
 			if capReason != "" {
 				break
 			}
-			// A kind the grant lists under PerAction needs a word for this act, spent here.
+			// A kind the grant lists under PerAction needs a word for this act, spent inside submit under g.mu.
 			if containsString(pol.Grant.PerAction, action.Kind) {
+				if p.ID == "" {
+					capReason = "the capability has no jti"
+					break
+				}
 				if p.Act == "" {
 					capReason = action.Kind + " needs the operator's word for this act, and this word names a period instead"
 					break
@@ -489,16 +497,8 @@ func (g *Gateway) SubmitWith(run string, action policy.Action, principal string,
 					capReason = "the operator's word names another act than this one"
 					break
 				}
-				fresh, err := g.cfg.Store.Spend(p.ID)
-				if err != nil {
-					capReason = "the word could not be spent: " + err.Error()
-					break
-				}
-				if !fresh {
-					capReason = "this word was already spent"
-					break
-				}
-				merged["control_word"] = map[string]any{"act": p.Act, "spent": true}
+				spendID = p.ID
+				spendAct = p.Act
 			}
 		}
 	} else if token != "" {
@@ -506,7 +506,7 @@ func (g *Gateway) SubmitWith(run string, action policy.Action, principal string,
 	} else if g.cfg.Policy.PerTask() {
 		_, capReason = g.cfg.Policy.ForTask("")
 	}
-	return g.submit(run, action, principal, merged, prem, pol, g.cfg.Policy.Grant.SubmitterKey != "" && state != "verified", capReason)
+	return g.submit(run, action, principal, merged, prem, pol, g.cfg.Policy.Grant.SubmitterKey != "" && state != "verified", capReason, spendID, spendAct)
 }
 
 // SubmitIn is one intercepted step within a run. The path summary the policy
@@ -522,12 +522,12 @@ func (g *Gateway) SubmitIn(run string, action policy.Action, principal string, e
 	} else if g.cfg.Policy.PerTask() {
 		_, capReason = g.cfg.Policy.ForTask("")
 	}
-	return g.submit(run, action, principal, extension, prem, g.cfg.Policy, g.cfg.Policy.Grant.SubmitterKey != "", capReason)
+	return g.submit(run, action, principal, extension, prem, g.cfg.Policy, g.cfg.Policy.Grant.SubmitterKey != "", capReason, "", "")
 }
 
 // submit judges under pol: the agent's policy, or the one task of it the capability
 // selected. The bundle a record names stays the agent's; the task is in control_task.
-func (g *Gateway) submit(run string, action policy.Action, principal string, extension map[string]any, prem *premises.Material, pol policy.Policy, unsigned bool, capReason string) Verdict {
+func (g *Gateway) submit(run string, action policy.Action, principal string, extension map[string]any, prem *premises.Material, pol policy.Policy, unsigned bool, capReason, spendID, spendAct string) Verdict {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	phi := g.summary(run)
@@ -613,6 +613,17 @@ func (g *Gateway) submit(run string, action policy.Action, principal string, ext
 			}
 		}
 		extension["control_lifecycle"] = rs.Claims()
+	}
+	// Spend a per-action capability only once every check has allowed the action, under g.mu.
+	if verdict == "ALLOW" && spendID != "" {
+		fresh, err := g.cfg.Store.Spend(spendID)
+		if err != nil {
+			verdict, reason = "DENY", "the word could not be spent: "+err.Error()
+		} else if !fresh {
+			verdict, reason = "DENY", "this word was already spent"
+		} else {
+			extension["control_word"] = map[string]any{"act": spendAct, "spent": true}
+		}
 	}
 
 	link := evidence.Link(g.head, snapshotDigest, verdict)

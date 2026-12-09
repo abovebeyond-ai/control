@@ -154,7 +154,7 @@ func (g GitHub) credential(ctx context.Context, client *http.Client, base, owner
 
 func (g GitHub) Perform(ctx context.Context, a policy.Action) Outcome {
 	owner, repo, ok := strings.Cut(a.Resource, "/")
-	if !ok || owner == "" || repo == "" {
+	if !ok || !validGHSegment(owner) || !validGHSegment(repo) {
 		return Outcome{Error: "resource is not owner/repo"}
 	}
 	base := g.Base
@@ -207,7 +207,7 @@ func (g GitHub) Perform(ctx context.Context, a policy.Action) Outcome {
 	case "workflow.dispatch":
 		workflow, _ := a.Params["workflow"].(string)
 		ref, _ := a.Params["ref"].(string)
-		if workflow == "" || ref == "" {
+		if !validGHSegment(workflow) || ref == "" {
 			return Outcome{Error: "workflow.dispatch needs params.workflow and params.ref"}
 		}
 		inputs, _ := a.Params["inputs"].(map[string]any)
@@ -241,7 +241,7 @@ func (g GitHub) Perform(ctx context.Context, a policy.Action) Outcome {
 		baseSHA, _ := a.Params["base_sha"].(string)
 		message, _ := a.Params["message"].(string)
 		want, _ := a.Params["files_sha256"].(string)
-		if branch == "" || baseSHA == "" || want == "" {
+		if branch == "" || !validGHSegment(baseSHA) || want == "" {
 			return Outcome{Error: "branch.push needs params.branch, params.base_sha and params.files_sha256"}
 		}
 		files, err := DecodeFiles(a.Attached["files"])
@@ -370,7 +370,7 @@ func (g GitHub) Perform(ctx context.Context, a policy.Action) Outcome {
 		return done(detail)
 	case "branch.delete":
 		branch, _ := a.Params["branch"].(string)
-		if branch == "" || !strings.HasPrefix(branch, "elixir/") {
+		if branch == "" || !strings.HasPrefix(branch, "elixir/") || !validGHRef(branch) {
 			// Only branches of the agent's own naming: the gateway deletes what it pushed, never a person's branch.
 			return Outcome{Error: "branch.delete needs params.branch under elixir/"}
 		}
@@ -559,6 +559,27 @@ const FooterMark = "<!-- proof-of-control -->"
 // commitID is a full git commit id, the only form preview.push sets a branch to: a short
 // id or a branch name would let the far end resolve it to something else than what was judged.
 var commitID = regexp.MustCompile(`^[0-9a-f]{40}$`)
+
+var ghSegment = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+
+// validGHSegment accepts a single GitHub path component (owner, repo, workflow filename, commit ref)
+// with no traversal, query, fragment, or percent-encoding characters.
+func validGHSegment(s string) bool {
+	return s != "" && s != "." && s != ".." && ghSegment.MatchString(s)
+}
+
+// validGHRef accepts a slash-separated Git ref name where every component is a safe path segment.
+func validGHRef(s string) bool {
+	if s == "" || strings.HasPrefix(s, "/") || strings.HasSuffix(s, "/") {
+		return false
+	}
+	for _, seg := range strings.Split(s, "/") {
+		if !validGHSegment(seg) {
+			return false
+		}
+	}
+	return true
+}
 
 // wholeNumber reads a JSON number that must be an integer.
 func wholeNumber(v any) (int, bool) {

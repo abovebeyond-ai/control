@@ -203,6 +203,30 @@ func TestTheResourceIsAPrefixedSlugAndNoTokenMeansNoCall(t *testing.T) {
 	}
 }
 
+// A slug, task key or playbook is one path segment: a dot segment or a percent escape would
+// let the web server clean the joined path into another route.
+func TestAPortalPathSegmentCannotClimbOut(t *testing.T) {
+	srv, calls := fakePortal(t)
+	p := portalWithToken(t, srv.URL)
+	for _, bad := range []string{".", "..", "%2e%2e", "a%2fb", `a\b`} {
+		if o := p.Perform(context.Background(), policy.Action{Kind: "portal.task", Resource: "portal:" + bad, Params: map[string]any{"key": "packages", "state": "bezig"}}); o.OK {
+			t.Fatalf("slug %q must be refused", bad)
+		}
+		if o := p.Perform(context.Background(), policy.Action{Kind: "portal.task", Resource: "portal:hoet", Params: map[string]any{"key": bad, "state": "bezig"}}); o.OK {
+			t.Fatalf("task key %q must be refused", bad)
+		}
+		if o := p.Perform(context.Background(), policy.Action{Kind: "portal.playbook", Resource: "portal:hoet", Params: map[string]any{"playbook": bad}}); o.OK {
+			t.Fatalf("playbook %q must be refused", bad)
+		}
+	}
+	if len(*calls) != 0 {
+		t.Fatalf("a refused segment must not reach Portal: %+v", *calls)
+	}
+	if o := p.Perform(context.Background(), policy.Action{Kind: "portal.task", Resource: "portal:hoet.be", Params: map[string]any{"key": "vuln:runtime.php", "state": "bezig"}}); !o.OK {
+		t.Fatalf("a dot inside a segment is fine: %+v", o)
+	}
+}
+
 // An invoice travels with its expense, bound by digest; the expense is written first,
 // then the file goes on it. Without files_sha256 an expense passes without a file, and a
 // digest that does not match the attachment is refused before anything is written.

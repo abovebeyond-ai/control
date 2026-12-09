@@ -11,12 +11,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -32,6 +34,7 @@ var unsafe = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
 type Store struct {
 	Dir       string
 	Available bool // false models pipeline failure, for the fail-closed test
+	spendMu   sync.Mutex
 }
 
 // Open a store at a directory, creating it.
@@ -171,23 +174,37 @@ func (s *Store) RecordAccess(info map[string]any) error {
 // expired, and "the operator signed this action" would mean "signed one like it, once".
 // Durable on purpose: a restart that forgets is a restart that allows a replay.
 func (s *Store) Spend(id string) (bool, error) {
-	path := filepath.Join(s.Dir, "spent.jsonl")
-	if raw, err := os.ReadFile(path); err == nil {
-		for _, line := range strings.Split(string(raw), "\n") {
-			var seen struct {
-				ID string `json:"jti"`
-			}
-			if json.Unmarshal([]byte(line), &seen) == nil && seen.ID == id {
-				return false, nil
-			}
-		}
+	if id == "" {
+		return false, errors.New("capability has no jti")
 	}
-	line, _ := json.Marshal(map[string]any{"jti": id, "at": time.Now().UTC().Format(time.RFC3339)})
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o640)
+	s.spendMu.Lock()
+	defer s.spendMu.Unlock()
+	path := filepath.Join(s.Dir, "spent.jsonl")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o640)
 	if err != nil {
 		return false, err
 	}
 	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		return false, err
+	}
+	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return false, err
+	}
+	raw, err := io.ReadAll(f)
+	if err != nil {
+		return false, err
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		var seen struct {
+			ID string `json:"jti"`
+		}
+		if json.Unmarshal([]byte(line), &seen) == nil && seen.ID == id {
+			return false, nil
+		}
+	}
+	line, _ := json.Marshal(map[string]any{"jti": id, "at": time.Now().UTC().Format(time.RFC3339)})
 	if _, err := f.Write(append(line, '\n')); err != nil {
 		return false, err
 	}

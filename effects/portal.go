@@ -55,10 +55,18 @@ func (p Portal) token() (string, error) {
 // PortalSlug reads the project out of a Portal resource.
 func PortalSlug(resource string) (string, bool) {
 	slug, ok := strings.CutPrefix(resource, PortalResourcePrefix)
-	if !ok || slug == "" || strings.ContainsAny(slug, "/ ?#") {
+	if !ok || !portalSegment(slug) {
 		return "", false
 	}
 	return slug, true
+}
+
+// portalSegment reports whether s can stand as one segment of a Portal ingest path. The
+// gateway builds the path by joining strings, so a segment that is "." or "..", or that holds
+// a separator, a query, or a percent escape (%2e%2e, %2f), would let a grant for one project
+// reach another route once the web server cleans the path.
+func portalSegment(s string) bool {
+	return s != "" && s != "." && s != ".." && !strings.ContainsAny(s, "/\\ ?#%")
 }
 
 func (p Portal) Perform(ctx context.Context, a policy.Action) Outcome {
@@ -256,7 +264,7 @@ func (p Portal) Perform(ctx context.Context, a policy.Action) Outcome {
 		return Outcome{OK: true, Detail: map[string]any{"project": slug, "fields": names}}
 	case "portal.task":
 		key, state := str("key"), str("state")
-		if key == "" || state == "" || strings.ContainsAny(key, "/ ?#") {
+		if state == "" || !portalSegment(key) {
 			return Outcome{Error: "portal.task needs params.key and params.state"}
 		}
 		payload := map[string]any{"state": state}
@@ -288,7 +296,7 @@ func (p Portal) Perform(ctx context.Context, a policy.Action) Outcome {
 		return Outcome{OK: true, Detail: map[string]any{"project": slug, "queued": body["queued"], "only": str("only")}}
 	case "portal.playbook":
 		playbook := str("playbook")
-		if playbook == "" || strings.ContainsAny(playbook, "/ ?#") {
+		if !portalSegment(playbook) {
 			return Outcome{Error: "portal.playbook needs params.playbook"}
 		}
 		status, body, err := call("POST", "playbooks/"+playbook+"/"+slug, map[string]any{})

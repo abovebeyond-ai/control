@@ -306,7 +306,10 @@ func grantNarrower(cur, next Grant) string {
 	if r := firstOutside(next.Resources, cur.Resources); r != "" {
 		return "adds the resource " + r
 	}
-	if cur.MaxPerKind > 0 && (next.MaxPerKind == 0 || next.MaxPerKind > cur.MaxPerKind) {
+	if next.MaxPerKind < 0 {
+		return "sets a negative count per kind"
+	}
+	if cur.MaxPerKind > 0 && (next.MaxPerKind <= 0 || next.MaxPerKind > cur.MaxPerKind) {
 		return "raises the count per kind"
 	}
 	if k := firstOutside(cur.PremisesFor, next.PremisesFor); k != "" {
@@ -366,6 +369,21 @@ func grantNarrower(cur, next Grant) string {
 // definition of done or a required check, or lifting a limit gives a run room the owner did not
 // sign, so only the owner's token may.
 func lifecycleLooser(cur, next *Lifecycle) string {
+	if next != nil {
+		for _, l := range []struct {
+			name string
+			val  int
+		}{
+			{"max_minutes", next.MaxMinutes},
+			{"max_requests", next.MaxRequests},
+			{"checkpoint_every", next.CheckpointEvery},
+			{"max_handovers", next.MaxHandovers},
+		} {
+			if l.val < 0 {
+				return "sets a negative run " + l.name
+			}
+		}
+	}
 	if cur == nil {
 		return ""
 	}
@@ -387,7 +405,7 @@ func lifecycleLooser(cur, next *Lifecycle) string {
 		{"checkpoint_every", cur.CheckpointEvery, next.CheckpointEvery},
 		{"max_handovers", cur.MaxHandovers, next.MaxHandovers},
 	} {
-		if l.cur > 0 && (l.next == 0 || l.next > l.cur) {
+		if l.cur > 0 && (l.next <= 0 || l.next > l.cur) {
 			return "raises the run's " + l.name
 		}
 	}
