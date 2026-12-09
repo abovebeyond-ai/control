@@ -3,6 +3,7 @@ package log
 import (
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 )
 
@@ -23,5 +24,39 @@ func TestTheFailureLogSurvivesAnUnwritableStore(t *testing.T) {
 	}
 	if s.Failures() != 1 || filepath.Dir(s.FailuresPath()) != dir {
 		t.Fatalf("failures %d at %s", s.Failures(), s.FailuresPath())
+	}
+}
+
+func TestSpendRejectsEmptyAndSerialisesConcurrentReplay(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "store"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fresh, err := s.Spend(""); err == nil || fresh {
+		t.Fatalf("empty jti must fail, got fresh=%v err=%v", fresh, err)
+	}
+	const n = 8
+	var wg sync.WaitGroup
+	results := make([]bool, n)
+	errs := make([]error, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			results[idx], errs[idx] = s.Spend("jti-race-1")
+		}(i)
+	}
+	wg.Wait()
+	wins := 0
+	for i := 0; i < n; i++ {
+		if errs[i] != nil {
+			t.Fatalf("Spend[%d] error: %v", i, errs[i])
+		}
+		if results[i] {
+			wins++
+		}
+	}
+	if wins != 1 {
+		t.Fatalf("expected exactly 1 Spend winner, got %d", wins)
 	}
 }

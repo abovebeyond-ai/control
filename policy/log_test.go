@@ -347,3 +347,32 @@ func TestATokenThatIsNotAVersionDoesNotParse(t *testing.T) {
 		t.Error("a payload with a field the gateway does not know must not parse")
 	}
 }
+
+func TestNegativeLimitsAreRefusedAsWidening(t *testing.T) {
+	k := newLogKeys(t)
+	head := bootHead()
+	g := head.Agents[shed].Grant
+	g.MaxPerKind = -1
+	badCount := sign(t, k.elixir, version(head, elixir, map[string]HandGrant{shed: {Grant: g}}, head.Systems))
+	if _, err := Next(head, badCount, k.signers, now); err == nil {
+		t.Fatal("negative max_per_kind must be refused for a narrow signer")
+	}
+
+	g2 := head.Agents[shed].Grant
+	g2.Lifecycle = &Lifecycle{MaxMinutes: -5}
+	badLife := sign(t, k.elixir, version(head, elixir, map[string]HandGrant{shed: {Grant: g2}}, head.Systems))
+	if _, err := Next(head, badLife, k.signers, now); err == nil {
+		t.Fatal("negative lifecycle limit must be refused for a narrow signer")
+	}
+}
+
+func TestResourceWildcardRejectsTraversalAndFragments(t *testing.T) {
+	for _, bad := range []string{"acme/../other", "acme/repo/merges#", "acme/repo?x=1", "acme/repo%2fother"} {
+		if ResourceCovered([]string{"acme/*"}, bad) {
+			t.Errorf("ResourceCovered matched %q under acme/*", bad)
+		}
+	}
+	if !ResourceCovered([]string{"acme/*"}, "acme/portal") {
+		t.Error("ResourceCovered did not match acme/portal under acme/*")
+	}
+}

@@ -64,3 +64,24 @@ func TestEveryHandledKindIsClaimed(t *testing.T) {
 		}
 	}
 }
+
+func TestGitHubPathSegmentsRejectTraversalAndFragments(t *testing.T) {
+	for _, bad := range []string{"", ".", "..", "a/b", "repo/merges#", "w?x=1", "a%2fb", "a\\b"} {
+		if validGHSegment(bad) {
+			t.Errorf("validGHSegment(%q) = true, want false", bad)
+		}
+	}
+	for _, good := range []string{"abovebeyond-ai", "portal.cli", "security_1.yml", "abc123"} {
+		if !validGHSegment(good) {
+			t.Errorf("validGHSegment(%q) = false, want true", good)
+		}
+	}
+	for _, badRef := range []string{"elixir/../main", "elixir/../../repos", "elixir/a#b", "elixir/", "/elixir/a", "elixir/a?b=1"} {
+		if validGHRef(badRef) {
+			t.Errorf("validGHRef(%q) = true, want false", badRef)
+		}
+	}
+	if !validGHRef("elixir/security-2026-12-09") {
+		t.Error("validGHRef rejected a normal branch")
+	}
+}

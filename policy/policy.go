@@ -374,6 +374,9 @@ func ResourceCovered(list []string, resource string) bool {
 			return true
 		}
 		if strings.HasSuffix(x, "/*") && strings.HasPrefix(resource, strings.TrimSuffix(x, "*")) && len(resource) > len(x)-1 {
+			if strings.Contains(resource, "..") || strings.ContainsAny(resource, "?#\\%") {
+				continue
+			}
 			return true
 		}
 	}
