@@ -384,3 +384,153 @@ func TestAReadTokenIsMintedReadOnlyFromTheApp(t *testing.T) {
 		t.Fatalf("without an App there is nothing to mint from: %v", err)
 	}
 }
+
+// pullServer answers the App's token calls, the opening of a pull request with open, and
+// the list of open pull requests for the branch with listed.
+func pullServer(t *testing.T, open func(w http.ResponseWriter), listed func() []map[string]any, query *atomic.Value) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/orgs/abovebeyond-ai/installation":
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": 77})
+		case r.URL.Path == "/app/installations/77/access_tokens":
+			w.WriteHeader(201)
+			_ = json.NewEncoder(w).Encode(map[string]any{"token": "ghs_minted", "expires_at": time.Now().Add(time.Hour).Format(time.RFC3339)})
+		case r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/pulls"):
+			open(w)
+		case r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/pulls"):
+			if query != nil {
+				query.Store(r.URL.RawQuery)
+			}
+			_ = json.NewEncoder(w).Encode(listed())
+		default:
+			w.WriteHeader(404)
+			_ = json.NewEncoder(w).Encode(map[string]any{"message": "unexpected " + r.URL.Path})
+		}
+	}))
+}
+
+func quickReadBack(t *testing.T) {
+	t.Helper()
+	waits := readBackWaits
+	readBackWaits = []time.Duration{time.Millisecond, time.Millisecond}
+	t.Cleanup(func() { readBackWaits = waits })
+	appTokens.Lock()
+	appTokens.m = map[string]struct {
+		token   string
+		expires time.Time
+	}{}
+	appTokens.Unlock()
+}
+
+// GitHub can answer a server error to a pull request it did create. The gateway then looks,
+// and records the pull request it finds as opened, with the error beside it.
+func TestAPullRequestGitHubCreatedDespiteAServerErrorIsRecordedAsOpened(t *testing.T) {
+	dir, _ := appDir(t)
+	quickReadBack(t)
+	body := "Text.\n\nEvidence: abc"
+	var query atomic.Value
+	srv := pullServer(t, func(w http.ResponseWriter) {
+		w.WriteHeader(500)
+	}, func() []map[string]any {
+		return []map[string]any{{"html_url": "https://github.com/o/r/pull/1176", "number": 1176, "title": "t", "body": strings.ReplaceAll(body, "\n", "\r\n")}}
+	}, &query)
+	defer srv.Close()
+
+	open := policy.Action{Kind: "pull.open", Resource: "abovebeyond-ai/repo", Params: map[string]any{"branch": "workbench/x", "base": "main", "title": "t", "body": body}}
+	out := GitHub{SecretsDir: dir, Base: srv.URL, Client: srv.Client()}.Perform(context.Background(), open)
+	if !out.OK || out.Detail["number"] != float64(1176) || out.Detail["url"] != "https://github.com/o/r/pull/1176" {
+		t.Fatalf("the pull request GitHub created must be recorded as opened: %+v", out)
+	}
+	if got, _ := out.Detail["read_back"].(string); !strings.Contains(got, "500") {
+		t.Fatalf("the record must keep what GitHub answered first, got %v", out.Detail["read_back"])
+	}
+	if q, _ := query.Load().(string); !strings.Contains(q, "head=abovebeyond-ai%3Aworkbench%2Fx") || !strings.Contains(q, "state=open") || !strings.Contains(q, "base=main") {
+		t.Fatalf("the look must ask for this branch's open pull requests into the base, got %q", q)
+	}
+}
+
+// When nothing was created, the server error stays a failure and says that it looked.
+func TestAServerErrorWithNoPullRequestStaysAFailure(t *testing.T) {
+	dir, _ := appDir(t)
+	quickReadBack(t)
+	var looks atomic.Int32
+	srv := pullServer(t, func(w http.ResponseWriter) {
+		w.WriteHeader(502)
+		_ = json.NewEncoder(w).Encode(map[string]any{"message": "Server Error"})
+	}, func() []map[string]any {
+		looks.Add(1)
+		return []map[string]any{}
+	}, nil)
+	defer srv.Close()
+
+	open := policy.Action{Kind: "pull.open", Resource: "abovebeyond-ai/repo", Params: map[string]any{"branch": "workbench/x", "base": "main", "title": "t", "body": "b"}}
+	out := GitHub{SecretsDir: dir, Base: srv.URL, Client: srv.Client()}.Perform(context.Background(), open)
+	if out.OK || !strings.Contains(out.Error, "GitHub answered 502") || !strings.Contains(out.Error, "no pull request for the branch afterwards") {
+		t.Fatalf("no pull request means a failure that says it looked: %+v", out)
+	}
+	if n := looks.Load(); int(n) != len(readBackWaits) {
+		t.Fatalf("the gateway must look %d times, looked %d", len(readBackWaits), n)
+	}
+}
+
+// A pull request on the branch with another title or body is not this action's, and the
+// gateway never claims it.
+func TestAnotherPullRequestOnTheBranchIsNeverClaimed(t *testing.T) {
+	dir, _ := appDir(t)
+	quickReadBack(t)
+	srv := pullServer(t, func(w http.ResponseWriter) {
+		w.WriteHeader(500)
+	}, func() []map[string]any {
+		return []map[string]any{{"html_url": "https://github.com/o/r/pull/5", "number": 5, "title": "t", "body": "Text.\n\nEvidence: other"}}
+	}, nil)
+	defer srv.Close()
+
+	open := policy.Action{Kind: "pull.open", Resource: "abovebeyond-ai/repo", Params: map[string]any{"branch": "workbench/x", "base": "main", "title": "t", "body": "Text.\n\nEvidence: abc"}}
+	out := GitHub{SecretsDir: dir, Base: srv.URL, Client: srv.Client()}.Perform(context.Background(), open)
+	if out.OK || !strings.Contains(out.Error, "none with this action's title and body") {
+		t.Fatalf("another pull request must not be claimed: %+v", out)
+	}
+}
+
+// An answer lost on the way (a timeout after GitHub acted) is looked after too.
+func TestALostAnswerIsLookedAfter(t *testing.T) {
+	dir, _ := appDir(t)
+	quickReadBack(t)
+	srv := pullServer(t, func(w http.ResponseWriter) {
+		time.Sleep(200 * time.Millisecond)
+		w.WriteHeader(201)
+	}, func() []map[string]any {
+		return []map[string]any{{"html_url": "https://github.com/o/r/pull/7", "number": 7, "title": "t", "body": "b"}}
+	}, nil)
+	defer srv.Close()
+	client := srv.Client()
+	client.Timeout = 100 * time.Millisecond
+
+	open := policy.Action{Kind: "pull.open", Resource: "abovebeyond-ai/repo", Params: map[string]any{"branch": "workbench/x", "base": "main", "title": "t", "body": "b"}}
+	out := GitHub{SecretsDir: dir, Base: srv.URL, Client: client}.Perform(context.Background(), open)
+	if !out.OK || out.Detail["number"] != float64(7) {
+		t.Fatalf("a pull request behind a lost answer must be found: %+v", out)
+	}
+}
+
+// A refusal is an answer: GitHub said no, so the gateway does not look.
+func TestARefusalIsNotLookedAfter(t *testing.T) {
+	dir, _ := appDir(t)
+	quickReadBack(t)
+	var looks atomic.Int32
+	srv := pullServer(t, func(w http.ResponseWriter) {
+		w.WriteHeader(422)
+		_ = json.NewEncoder(w).Encode(map[string]any{"message": "Validation Failed"})
+	}, func() []map[string]any {
+		looks.Add(1)
+		return nil
+	}, nil)
+	defer srv.Close()
+
+	open := policy.Action{Kind: "pull.open", Resource: "abovebeyond-ai/repo", Params: map[string]any{"branch": "workbench/x", "base": "main", "title": "t", "body": "b"}}
+	out := GitHub{SecretsDir: dir, Base: srv.URL, Client: srv.Client()}.Perform(context.Background(), open)
+	if out.OK || out.Error != "GitHub answered 422: Validation Failed" || looks.Load() != 0 {
+		t.Fatalf("a refusal stays as GitHub said it, without a look: %+v looks=%d", out, looks.Load())
+	}
+}

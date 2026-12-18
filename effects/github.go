@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -181,7 +182,7 @@ func (g GitHub) Perform(ctx context.Context, a policy.Action) Outcome {
 		detail["via"] = via
 		return Outcome{OK: true, Detail: detail}
 	}
-	call := func(method, path string, body any) (int, map[string]any, error) {
+	send := func(method, path string, body any) (int, []byte, error) {
 		var buf bytes.Buffer
 		if body != nil {
 			_ = json.NewEncoder(&buf).Encode(body)
@@ -199,9 +200,16 @@ func (g GitHub) Perform(ctx context.Context, a policy.Action) Outcome {
 		}
 		defer res.Body.Close()
 		raw, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+		return res.StatusCode, raw, nil
+	}
+	call := func(method, path string, body any) (int, map[string]any, error) {
+		status, raw, err := send(method, path, body)
+		if err != nil {
+			return 0, nil, err
+		}
 		var out map[string]any
 		_ = json.Unmarshal(raw, &out)
-		return res.StatusCode, out, nil
+		return status, out, nil
 	}
 	switch a.Kind {
 	case "workflow.dispatch":
@@ -392,13 +400,29 @@ func (g GitHub) Perform(ctx context.Context, a policy.Action) Outcome {
 		}
 		draft, _ := a.Params["draft"].(bool)
 		status, body, err := call("POST", fmt.Sprintf("/repos/%s/%s/pulls", owner, repo), map[string]any{"head": head, "base": basis, "title": title, "body": text, "draft": draft})
-		if err != nil {
-			return Outcome{Error: err.Error()}
-		}
-		if status != 201 {
+		var answered string
+		switch {
+		case err != nil:
+			answered = err.Error()
+		case status >= 500:
+			answered = fmt.Sprintf("GitHub answered %d: %v", status, body["message"])
+		case status != 201:
 			return Outcome{Error: fmt.Sprintf("GitHub answered %d: %v", status, body["message"])}
 		}
+		if answered != "" {
+			// A server error or a lost answer does not mean nothing happened: on 10
+			// December 2026 GitHub answered 500 to a pull request it had created, and the
+			// record said failed while the pull request stood open. Look before saying so.
+			found, problem := readBackPull(ctx, send, owner, repo, head, basis, title, text)
+			if found == nil {
+				return Outcome{Error: answered + "; " + problem}
+			}
+			body = found
+		}
 		detail := map[string]any{"url": body["html_url"], "number": body["number"], "draft": draft}
+		if answered != "" {
+			detail["read_back"] = answered
+		}
 		if n, ok := wholeNumber(body["number"]); ok {
 			g.requestReview(ctx, call, owner, repo, n, detail)
 		}
@@ -496,6 +520,62 @@ func (g GitHub) Perform(ctx context.Context, a policy.Action) Outcome {
 // on the pull requests just before and after. Asking again is safe: a second request for
 // the same reviewer changes nothing.
 var reviewWaits = []time.Duration{3 * time.Second, 15 * time.Second}
+
+// readBackWaits are the pauses before each look for a pull request whose opening GitHub
+// did not confirm. They fit, with the review requests, inside the minute an effect gets.
+var readBackWaits = []time.Duration{2 * time.Second, 5 * time.Second}
+
+// readBackPull finds the open pull request from head into basis that carries exactly the
+// title and body the gateway sent. The body holds the action's evidence footer, so a match
+// is this action's pull request and no other. It returns the pull request, or why not.
+func readBackPull(ctx context.Context, send func(method, path string, body any) (int, []byte, error), owner, repo, head, basis, title, text string) (map[string]any, string) {
+	query := url.Values{"head": {owner + ":" + head}, "base": {basis}, "state": {"open"}}
+	problem := "no pull request for the branch afterwards"
+	for _, wait := range readBackWaits {
+		select {
+		case <-time.After(wait):
+		case <-ctx.Done():
+			return nil, problem + "; not looked again: " + ctx.Err().Error()
+		}
+		status, raw, err := send("GET", fmt.Sprintf("/repos/%s/%s/pulls?%s", owner, repo, query.Encode()), nil)
+		if err != nil {
+			problem = "looking afterwards: " + err.Error()
+			continue
+		}
+		if status != 200 {
+			problem = fmt.Sprintf("looking afterwards, GitHub answered %d", status)
+			continue
+		}
+		var pulls []map[string]any
+		if err := json.Unmarshal(raw, &pulls); err != nil {
+			problem = "looking afterwards: " + err.Error()
+			continue
+		}
+		problem = "no pull request for the branch afterwards"
+		for _, p := range pulls {
+			if p["title"] == title && sameText(p["body"], text) {
+				return p, ""
+			}
+		}
+		if len(pulls) > 0 {
+			// Someone's pull request on the branch, but not this action's: never claim it.
+			problem = fmt.Sprintf("%d pull request(s) for the branch afterwards, none with this action's title and body", len(pulls))
+			return nil, problem
+		}
+	}
+	return nil, problem
+}
+
+// sameText compares a body as GitHub returns it with the body that was sent, forgiving
+// only line endings and the whitespace at either end.
+func sameText(got any, sent string) bool {
+	s, ok := got.(string)
+	if !ok {
+		return sent == ""
+	}
+	norm := func(x string) string { return strings.TrimSpace(strings.ReplaceAll(x, "\r\n", "\n")) }
+	return norm(s) == norm(sent)
+}
 
 // requestReview asks the configured reviewer to look at a pull request, and writes what
 // GitHub said into the detail. Best effort by design: the proposal exists either way, and
