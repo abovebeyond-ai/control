@@ -9,8 +9,8 @@
 # verifier reading attestation.json deserves to know which build made it.
 set -euo pipefail
 
-RELEASE="${CONTROL_RELEASE:-v0.46.0}"
-GATEWAY_SHA="${CONTROL_GATEWAY_SHA:-76e529f606e9d6ee459243a295dcfb9469184faa48a7ac420744bf132e9b94a0}"
+RELEASE="${CONTROL_RELEASE:-v0.47.0}"
+GATEWAY_SHA="${CONTROL_GATEWAY_SHA:-827e0d4fe8d5c5f5ab57c222046bbd2bb16321e3d6cbe148e030bfb3e64c1cc8}"
 ISSUER="${CONTROL_ISSUER:-https://abovebeyond.ai/control/rehearsal}"
 # The rehearsal's own identity, overridden by the carried configuration on a real boot. It
 # names the successor since 13 September 2026; the first identifier (QmdUpq…) is final at
