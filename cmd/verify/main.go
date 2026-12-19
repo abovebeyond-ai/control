@@ -165,7 +165,24 @@ func main() {
 		broken += bootLayers(&rec, *endorsement, *releaseSHA384, *offline)
 	}
 	for _, agent := range agents {
+		// The live checkpoint is read before the chain, never after. Read after, every
+		// record written in between looked like truncation: on 19 December 2026 the daily
+		// check reported a checkpoint over 8169 records against 8166 presented, three
+		// records the gateway wrote while the checker was busy with anchors and quotes.
+		// Read before, the chain can only be longer, and its prefix must fold to it.
+		var cp gateway.Checkpoint
+		haveCheckpoint := false
+		if *checkpoint != "" {
+			raw, err := os.ReadFile(*checkpoint)
+			fail(err)
+			fail(json.Unmarshal(raw, &cp))
+			haveCheckpoint = log.Safe(cp.Agent) == log.Safe(agent)
+		} else if live != nil {
+			fail(live.get("/v1/checkpoint", map[string]string{"agent": agent}, &cp))
+			haveCheckpoint = true
+		}
 		records, err := src.Records(agent)
+		readAt := time.Now()
 		if err != nil {
 			fmt.Printf("BROKEN %s: %v\n", agent, err)
 			broken++
@@ -218,6 +235,10 @@ func main() {
 		incomplete := 0
 		for _, id := range order {
 			if !phases[id]["request"] || !phases[id]["effect"] || !phases[id]["result"] {
+				if inFlight(records, id, readAt) {
+					fmt.Printf("note   %s: action %s is still in flight: its request is under %s old\n", agent, id[:8], effectWindow)
+					continue
+				}
 				fmt.Printf("BROKEN %s: action %s lacks one of request, effect, result\n", agent, id[:8])
 				incomplete++
 			}
@@ -382,33 +403,12 @@ func main() {
 				}
 			}
 		}
-		var cp gateway.Checkpoint
-		haveCheckpoint := false
-		if *checkpoint != "" {
-			raw, err := os.ReadFile(*checkpoint)
-			fail(err)
-			fail(json.Unmarshal(raw, &cp))
-			haveCheckpoint = log.Safe(cp.Agent) == log.Safe(agent)
-		} else if live != nil {
-			// The live checkpoint: what the gateway signs right now must fold from
-			// the records it just handed over.
-			fail(live.get("/v1/checkpoint", map[string]string{"agent": agent}, &cp))
-			haveCheckpoint = true
-		}
 		if haveCheckpoint {
-			last := records[len(records)-1].Claims()
-			switch {
-			case !gateway.VerifyCheckpoint(cp, pub):
-				fmt.Printf("BROKEN %s: the checkpoint's signature does not verify\n", agent)
+			if ok, why := againstCheckpoint(cp, records, pub); ok {
+				fmt.Printf("holds  %s: %s\n", agent, why)
+			} else {
+				fmt.Printf("BROKEN %s: %s\n", agent, why)
 				broken++
-			case cp.TreeSize > len(records):
-				fmt.Printf("BROKEN %s: truncation detected: the checkpoint covers %d records, only %d presented\n", agent, cp.TreeSize, len(records))
-				broken++
-			case cp.TreeSize == len(records) && (cp.ChainHead != last["chain_head"] || cp.Root != last["merkle_root"]):
-				fmt.Printf("BROKEN %s: history rewritten: the chain presented does not fold to the checkpointed head\n", agent)
-				broken++
-			default:
-				fmt.Printf("holds  %s: checkpoint at size %d matches the chain\n", agent, cp.TreeSize)
 			}
 		}
 	}
@@ -668,4 +668,60 @@ func releaseAsset(tag, sha256Hex string) (string, error) {
 	}
 	sum := sha512.Sum384(raw)
 	return hex.EncodeToString(sum[:]), nil
+}
+
+// againstCheckpoint holds a chain to a checkpoint read before it: the chain may have grown
+// since, so the checkpoint covers a prefix, and the record at its size must carry its head
+// and its root. A chain shorter than the checkpoint lost records.
+func againstCheckpoint(cp gateway.Checkpoint, records []evidence.Token, pub ed25519.PublicKey) (bool, string) {
+	switch {
+	case !gateway.VerifyCheckpoint(cp, pub):
+		return false, "the checkpoint's signature does not verify"
+	case cp.TreeSize > len(records):
+		return false, fmt.Sprintf("truncation detected: the checkpoint covers %d records, only %d presented", cp.TreeSize, len(records))
+	case cp.TreeSize == 0:
+		return true, "checkpoint at size 0"
+	}
+	at := records[cp.TreeSize-1].Claims()
+	if cp.ChainHead != at["chain_head"] || cp.Root != at["merkle_root"] {
+		return false, "history rewritten: the chain presented does not fold to the checkpointed head"
+	}
+	if since := len(records) - cp.TreeSize; since > 0 {
+		return true, fmt.Sprintf("checkpoint at size %d matches the chain at that size; %d record(s) written since", cp.TreeSize, since)
+	}
+	return true, fmt.Sprintf("checkpoint at size %d matches the chain", cp.TreeSize)
+}
+
+// effectWindow is how long an action may lack its effect and result when the chain is
+// read: the gateway gives an effect a minute, and the margin covers the result after it.
+const effectWindow = 2 * time.Minute
+
+// inFlight says whether an incomplete action may simply not be finished yet: it has a
+// request, issued less than effectWindow before the chain was read. One older than that
+// never got its effect or result, and stays broken.
+func inFlight(records []evidence.Token, id string, readAt time.Time) bool {
+	for _, tok := range records {
+		c := tok.Claims()
+		if c["control_action"] != id || c["control_phase"] != "request" {
+			continue
+		}
+		iat, ok := wholeSeconds(tok["iat"])
+		return ok && readAt.Sub(time.Unix(iat, 0)) < effectWindow
+	}
+	return false
+}
+
+func wholeSeconds(v any) (int64, bool) {
+	switch n := v.(type) {
+	case int64:
+		return n, true
+	case int:
+		return int64(n), true
+	case float64:
+		return int64(n), true
+	case json.Number:
+		i, err := n.Int64()
+		return i, err == nil
+	}
+	return 0, false
 }
