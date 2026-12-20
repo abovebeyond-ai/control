@@ -101,6 +101,53 @@ type Gateway struct {
 
 // Open rebuilds the chain from the store. A log whose last record does not
 // replay refuses to open: acting on top of a rewrite is how it gets covered.
+// OtherMeasurementError: the agent's chain is whole, but it was judged under another
+// measurement than this gateway's. It happens when the confidential VM comes back from a stop
+// and start on new firmware (28 October and 19 December 2026). The chain is over for this
+// environment; retiring it and opening again starts a new one.
+type OtherMeasurementError struct {
+	Agent   string
+	Was     string // the measurement the chain was judged under, untagged hex
+	Now     string // this gateway's, untagged hex
+	Records int
+}
+
+func (e *OtherMeasurementError) Error() string {
+	return fmt.Sprintf("the evidence log for %s (%d records) was judged under measurement %s, this gateway measures %s; retire the chain before acting", e.Agent, e.Records, e.Was, e.Now)
+}
+
+// RetiredName is the name a chain judged under the measurement was retires under: the first
+// eight hex digits, as the retirements of 28 October 2026 were named by hand.
+func (e *OtherMeasurementError) RetiredName() string {
+	was := e.Was
+	if len(was) > 8 {
+		was = was[:8]
+	}
+	return "mrtd-" + was
+}
+
+// intact replays a chain without judging it: every record signed by the key, numbered in
+// sequence, and each chain head the link of the one before.
+func intact(records []evidence.Token, pub ed25519.PublicKey) error {
+	head := evidence.GenesisHead()
+	for i, tok := range records {
+		if !evidence.Verify(tok, pub) {
+			return fmt.Errorf("record %d is not signed by this gateway's key", i)
+		}
+		c := tok.Claims()
+		snapshot, err := canonical.Untag(str(c["canonical_snapshot_hash"]))
+		if err != nil || num(c["step_index"]) != i {
+			return fmt.Errorf("the log has a gap at record %d", i)
+		}
+		link := evidence.Link(head, snapshot, str(c["verdict"]))
+		if ch, err := canonical.Untag(str(c["chain_head"])); err != nil || ch != link {
+			return fmt.Errorf("the log breaks at record %d", i)
+		}
+		head = link
+	}
+	return nil
+}
+
 func Open(cfg Config) (*Gateway, error) {
 	if cfg.Store == nil || cfg.Key == nil || cfg.Agent == "" {
 		return nil, errors.New("gateway: store, key and agent are required")
@@ -142,6 +189,21 @@ func Open(cfg Config) (*Gateway, error) {
 	if err != nil {
 		return nil, err
 	}
+	if len(records) > 0 {
+		// A chain judged under another measurement is another environment's chain:
+		// appending to it would hand the verifier a break at this record. When the chain is
+		// whole (every record signed by this key, in sequence, each link folding to the
+		// next), that is a new environment and not a tampered log, and the caller may retire
+		// it and start anew (OtherMeasurementError). Anything less is a halt as before.
+		att, _ := records[0]["submods"].(map[string]any)
+		attestation, _ := att["attestation"].(map[string]any)
+		if _, m, err := canonical.UntagAny(str(attestation["measurement"])); err == nil && m != measurement {
+			if err := intact(records, cfg.Key.Public().(ed25519.PublicKey)); err != nil {
+				return nil, fmt.Errorf("the evidence log for %s was judged under measurement %s, this gateway measures %s:%s, and %v; refusing to act on top of it", cfg.Agent, str(attestation["measurement"]), alg, measurement, err)
+			}
+			return nil, &OtherMeasurementError{Agent: cfg.Agent, Was: m, Now: measurement, Records: len(records)}
+		}
+	}
 	for i, tok := range records {
 		c := tok.Claims()
 		// The link alone is not the proof. Until 22 September 2026 this replay checked
@@ -152,13 +214,10 @@ func Open(cfg Config) (*Gateway, error) {
 			return nil, fmt.Errorf("record %d of the evidence log for %s is not signed by this gateway's key; refusing to act on top of it", i, cfg.Agent)
 		}
 		if i == 0 {
-			// A chain judged under another measurement is another environment's
-			// chain: appending to it would hand the verifier a break at this
-			// record. Rotate it (rename the log and its attachments) and start
-			// anew; the retired chain verifies on its own with its own measurement.
+			// A first record whose measurement cannot be read at all is no environment's.
 			att, _ := tok["submods"].(map[string]any)
 			attestation, _ := att["attestation"].(map[string]any)
-			if _, m, err := canonical.UntagAny(str(attestation["measurement"])); err != nil || m != measurement {
+			if _, _, err := canonical.UntagAny(str(attestation["measurement"])); err != nil {
 				return nil, fmt.Errorf("the evidence log for %s was judged under measurement %s, this gateway measures %s:%s; rotate the log before acting", cfg.Agent, str(attestation["measurement"]), alg, measurement)
 			}
 		}
