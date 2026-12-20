@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"github.com/abovebeyond-ai/control/attest"
 	"github.com/abovebeyond-ai/control/canonical"
 	"github.com/abovebeyond-ai/control/capability"
@@ -404,12 +405,84 @@ func TestPathLimitsArePerRunAndSurviveARestart(t *testing.T) {
 	if r := evidence.VerifyChain(func() []evidence.Token { r, _ := store.Records(cfg.Agent); return r }(), g.PublicKey(), g.Measurement()); !r.OK {
 		t.Fatal(r.Reason)
 	}
-	// Another engine, another measurement: the log refuses to open under it.
+	// Another engine, another measurement: the log refuses to open under it, and says the
+	// chain is whole, so it may be retired.
 	old := Engine
 	defer func() { engineForTest(old) }()
 	engineForTest("control-other")
-	if _, err := Open(cfg); err == nil || !strings.Contains(err.Error(), "rotate the log") {
-		t.Fatalf("a log judged under another measurement must refuse to open: %v", err)
+	var other *OtherMeasurementError
+	all, _ := store.Records(cfg.Agent)
+	if _, err := Open(cfg); !errors.As(err, &other) || other.Records != len(all) || other.RetiredName() != "mrtd-"+g.Measurement()[:8] {
+		t.Fatalf("a whole log judged under another measurement must refuse to open as OtherMeasurementError: %v", err)
+	}
+}
+
+// A chain under another measurement is retired and a new one starts at step 0; the retired
+// chain is kept whole and still verifies under its own measurement. A chain that is not whole
+// is never offered for retirement: that stays a halt.
+func TestAWholeChainUnderAnotherMeasurementIsRetiredAndANewOneStarts(t *testing.T) {
+	g, store := fixture(t)
+	if v := g.Submit(policy.Action{Kind: "workflow.dispatch", Resource: "x/y", Params: map[string]any{"workflow": "w", "ref": "main"}}, "did:webvh:QmTest:example.org", nil, nil); !v.Allowed() {
+		t.Fatal(v.Reason)
+	}
+	agent, key, before := g.cfg.Agent, g.PublicKey(), g.Measurement()
+	cfg := g.cfg
+	old := Engine
+	defer func() { engineForTest(old) }()
+	engineForTest("control-next-firmware")
+
+	var other *OtherMeasurementError
+	if _, err := Open(cfg); !errors.As(err, &other) {
+		t.Fatalf("expected OtherMeasurementError, got %v", err)
+	}
+	if err := store.Retire(agent, other.RetiredName()); err != nil {
+		t.Fatal(err)
+	}
+	g2, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := g2.Submit(policy.Action{Kind: "workflow.dispatch", Resource: "x/y", Params: map[string]any{"workflow": "w", "ref": "main"}}, "did:webvh:QmTest:example.org", nil, nil); !v.Allowed() {
+		t.Fatal(v.Reason)
+	}
+	live, _ := store.Records(agent)
+	if len(live) != 1 || num(live[0].Claims()["step_index"]) != 0 {
+		t.Fatalf("the new chain starts at step 0: %d records", len(live))
+	}
+	names, _ := store.Retired(agent)
+	if len(names) != 1 || names[0] != other.RetiredName() {
+		t.Fatalf("the retired chain is listed: %v", names)
+	}
+	retired, _ := store.RetiredRecords(agent, names[0])
+	if r := evidence.VerifyChain(retired, key, before); !r.OK || len(retired) != 1 {
+		t.Fatalf("the retired chain still verifies under its own measurement: %s (%d)", r.Reason, len(retired))
+	}
+	var action map[string]any
+	if found, _ := store.RetiredAttachment(agent, names[0], 0, "action", &action); !found {
+		t.Fatal("the retired chain keeps its attachments")
+	}
+	if err := store.Retire(agent, names[0]); err == nil {
+		t.Fatal("a retired name already taken must not be overwritten")
+	}
+}
+
+func TestATamperedChainUnderAnotherMeasurementIsAHaltNotARetirement(t *testing.T) {
+	g, store := fixture(t)
+	for i := 0; i < 3; i++ {
+		g.Submit(policy.Action{Kind: "workflow.dispatch", Resource: "x/y", Params: map[string]any{"workflow": "w", "ref": "main"}}, "did:webvh:QmTest:example.org", nil, nil)
+	}
+	path := filepath.Join(store.Dir, log.Safe(g.cfg.Agent)+".jsonl")
+	raw, _ := os.ReadFile(path)
+	lines := strings.Split(strings.TrimRight(string(raw), "\n"), "\n")
+	lines = append(lines[:1], lines[2:]...) // one record taken out of the middle
+	_ = os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o640)
+	old := Engine
+	defer func() { engineForTest(old) }()
+	engineForTest("control-next-firmware")
+	_, err := Open(g.cfg)
+	var other *OtherMeasurementError
+	if err == nil || errors.As(err, &other) || !strings.Contains(err.Error(), "refusing to act") {
+		t.Fatalf("a tampered chain must stay a halt: %v", err)
 	}
 }
 

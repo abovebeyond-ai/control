@@ -203,6 +203,7 @@ func main() {
 	mux.HandleFunc("GET /v1/attachment", s.accessed("attachment", s.attachment))
 	mux.HandleFunc("GET /v1/checkpoint", s.accessed("checkpoint", s.checkpoint))
 	mux.HandleFunc("GET /v1/records", s.accessed("records", s.records))
+	mux.HandleFunc("GET /v1/chains", s.accessed("chains", s.chains))
 	mux.HandleFunc("GET /v1/proof", s.accessed("proof", s.proof))
 	mux.HandleFunc("GET /v1/runs", s.accessed("runs", s.runs))
 	mux.HandleFunc("GET /v1/key", func(w http.ResponseWriter, r *http.Request) {
@@ -412,6 +413,20 @@ func (s *service) gateway(agent string) (*gateway.Gateway, error) {
 		gcfg.Revoked = s.revoked.Revoked
 	}
 	g, err := gateway.Open(gcfg)
+	// A whole chain under another measurement is a new environment, not a tampered log: on
+	// 28 October and 19 December 2026 the VM came back from a stop and start on new Google
+	// firmware, and every hand stood still until an operator moved the logs aside by hand.
+	// Only an attested gateway retires on its own, so the new measurement is one the hardware
+	// vouches for; a software gateway keeps refusing, and so does a chain that is not whole.
+	var other *gateway.OtherMeasurementError
+	if errors.As(err, &other) && s.attested != nil {
+		name := other.RetiredName()
+		if rerr := s.store.Retire(agent, name); rerr != nil {
+			return nil, fmt.Errorf("%v; retiring it as %s failed: %w", err, name, rerr)
+		}
+		fmt.Fprintf(os.Stderr, "%s: the chain of %d records judged under %s is retired as %s; a new chain starts under %s\n", agent, other.Records, other.Was, name, other.Now)
+		g, err = gateway.Open(gcfg)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -616,6 +631,9 @@ func (s *service) accessed(what string, next http.HandlerFunc) http.HandlerFunc 
 		if v := q.Get("from"); v != "" {
 			info["records_from"] = v
 		}
+		if v := q.Get("chain"); v != "" {
+			info["chain"] = v
+		}
 		if err := s.store.RecordAccess(info); err != nil {
 			_ = s.store.RecordFailure(map[string]any{"error": "access not recorded: " + err.Error(), "read": what})
 		}
@@ -789,7 +807,12 @@ func (s *service) attachment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var data any
-	found, err := s.store.Attachment(agent, step, name, &data)
+	var found bool
+	if chain := r.URL.Query().Get("chain"); chain != "" {
+		found, err = s.store.RetiredAttachment(agent, chain, step, name, &data)
+	} else {
+		found, err = s.store.Attachment(agent, step, name, &data)
+	}
 	if err != nil {
 		writeJSON(w, 500, map[string]any{"error": err.Error()})
 		return
@@ -821,7 +844,18 @@ func (s *service) records(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 404, map[string]any{"error": "unknown agent"})
 		return
 	}
-	records, err := s.store.Records(agent)
+	chain := r.URL.Query().Get("chain")
+	var records []evidence.Token
+	var err error
+	if chain != "" {
+		records, err = s.store.RetiredRecords(agent, chain)
+		if err == nil && records == nil {
+			writeJSON(w, 404, map[string]any{"error": "no retired chain " + chain})
+			return
+		}
+	} else {
+		records, err = s.store.Records(agent)
+	}
 	if err != nil {
 		writeJSON(w, 500, map[string]any{"error": err.Error()})
 		return
@@ -830,7 +864,41 @@ func (s *service) records(w http.ResponseWriter, r *http.Request) {
 	if from < 0 || from > len(records) {
 		from = 0
 	}
-	writeJSON(w, 200, map[string]any{"agent": agent, "from": from, "records": records[from:]})
+	out := map[string]any{"agent": agent, "from": from, "records": records[from:]}
+	if chain != "" {
+		out["chain"] = chain
+	}
+	writeJSON(w, 200, out)
+}
+
+// chains names an agent's retired chains: the ones moved aside when the gateway came up under
+// a new measurement, or by an operator after a halt. Each is read with records and attachment
+// and chain=<name>, so a mirror keeps every record, not only those of the live chain.
+func (s *service) chains(w http.ResponseWriter, r *http.Request) {
+	agent := r.URL.Query().Get("agent")
+	if _, ok := s.cfg.Agents[agent]; !ok {
+		writeJSON(w, 404, map[string]any{"error": "unknown agent"})
+		return
+	}
+	names, err := s.store.Retired(agent)
+	if err != nil {
+		writeJSON(w, 500, map[string]any{"error": err.Error()})
+		return
+	}
+	retired := []map[string]any{}
+	for _, name := range names {
+		records, err := s.store.RetiredRecords(agent, name)
+		if err != nil {
+			writeJSON(w, 500, map[string]any{"error": err.Error()})
+			return
+		}
+		entry := map[string]any{"chain": name, "records": len(records)}
+		if len(records) > 0 {
+			entry["chain_head"] = records[len(records)-1].Claims()["chain_head"]
+		}
+		retired = append(retired, entry)
+	}
+	writeJSON(w, 200, map[string]any{"agent": agent, "retired": retired})
 }
 
 // runs lists the runs of an agent judged under a lifecycle (docs/run-lifecycle.md): where each

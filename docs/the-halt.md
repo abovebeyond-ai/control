@@ -54,6 +54,20 @@ is what row 8.3.5 exists to rule out.
 4. **If the store was merely unreadable** (a full disk, a lost mount), fix that and the
    gateway resumes at the step it stood on.
 
+**A new measurement is not a halt.** When the confidential VM comes back from a stop and start
+on new firmware, its measurement changes and every chain was judged under the old one
+(28 October and 19 December 2026). Appending would hand a verifier a break, so the gateway
+does not; but nothing was altered either. An attested gateway therefore retires such a chain
+itself, at the first open after the boot, and only when the whole chain holds: every record
+signed by its key, numbered in sequence, each head the link of the one before. The log and its
+attachments are renamed with the old measurement (`<agent>.jsonl.mrtd-xxxxxxxx`,
+`<agent>.mrtd-xxxxxxxx/`), a new chain starts at step 0, and the retired one stays readable
+through `GET /v1/chains` and the `chain=` parameter of records and attachment, so a mirror keeps
+every record. A chain that does not hold under another measurement is still a halt, and a
+gateway that only attests in software never retires on its own: nothing vouches for its new
+measurement. Before this an operator did it by hand, and both times the hands stood still
+until someone did.
+
 **Tolerable outage.** The hands are asynchronous: a refused proposal is retried by a person
 or by the next scheduled run, so a halt of up to a working day costs nothing that cannot be
 redone. Nothing in the fleet depends on the gateway answering within a window.

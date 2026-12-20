@@ -970,3 +970,93 @@ func TestAKindTheVersionDefinesIsServedJudgedAndCarried(t *testing.T) {
 		t.Fatalf("one act on the system, its own parameters only: %v", acts)
 	}
 }
+
+// The VM comes back on new firmware: the gateway's measurement is not the one its chains were
+// judged under. An attested gateway retires each whole chain under the old measurement's name
+// and starts a new one, and serves the retired chain beside the live one; a gateway that only
+// attests in software keeps refusing, because nothing vouches for its new measurement.
+func TestAnAttestedGatewayRetiresAChainUnderAnotherMeasurementAndServesIt(t *testing.T) {
+	agent := "did:webvh:QmTest:example.org#agent-fix"
+	key := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{7}, 32))
+	pub := key.Public().(ed25519.PublicKey)
+	store, _ := log.Open(t.TempDir())
+	grant := policy.Grant{Principal: "did:webvh:QmTest:example.org", Kinds: []string{"workflow.dispatch"}, Resources: []string{"x/y"}, MaxPerKind: 1}
+	before, err := gateway.Open(gateway.Config{Issuer: "https://g.example", Agent: agent, Policy: policy.Policy{Grant: grant}, Store: store, Key: key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before.Submit(policy.Action{Kind: "workflow.dispatch", Resource: "x/y", Params: map[string]any{"workflow": "w", "ref": "main"}}, grant.Principal, nil, nil)
+	before.Submit(policy.Action{Kind: "workflow.dispatch", Resource: "x/y", Params: map[string]any{"workflow": "w", "ref": "main"}}, grant.Principal, nil, nil)
+
+	cfg := config{Issuer: "https://g.example"}
+	cfg.Agents = map[string]struct {
+		Grant policy.Grant `json:"grant"`
+	}{agent: {Grant: grant}}
+
+	// In software the measurement is the engine's; moving it is enough to stand for new firmware.
+	soft := &service{cfg: cfg, key: key, store: store, gateways: map[string]*gateway.Gateway{}}
+	engine := gateway.Engine
+	gateway.Engine = "control-next-firmware"
+	defer func() { gateway.Engine = engine }()
+	if _, err := soft.gateway(agent); err == nil {
+		t.Fatal("a gateway that attests only in software must keep refusing")
+	}
+	if names, _ := store.Retired(agent); len(names) != 0 {
+		t.Fatalf("nothing may be retired without an attestation: %v", names)
+	}
+
+	raw := append([]byte(nil), testdata.RawQuote...)
+	rd := attest.ReportDataForKey(pub)
+	copy(raw[attest.ReportDataOffset:], rd[:])
+	rec, _ := attest.FromRaw(raw, "rehearsal", pub)
+	s := &service{cfg: cfg, key: key, store: store, attested: rec, gateways: map[string]*gateway.Gateway{}}
+	g, err := s.gateway(agent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := g.Submit(policy.Action{Kind: "workflow.dispatch", Resource: "x/y", Params: map[string]any{"workflow": "w", "ref": "main"}}, grant.Principal, nil, nil); !v.Allowed() {
+		t.Fatalf("the new chain acts: %s", v.Reason)
+	}
+	name := "mrtd-" + before.Measurement()[:8]
+
+	rr := httptest.NewRecorder()
+	s.chains(rr, httptest.NewRequest("GET", "/v1/chains?agent="+url.QueryEscape(agent), nil))
+	var listed struct {
+		Retired []struct {
+			Chain   string `json:"chain"`
+			Records int    `json:"records"`
+		} `json:"retired"`
+	}
+	_ = json.Unmarshal(rr.Body.Bytes(), &listed)
+	if len(listed.Retired) != 1 || listed.Retired[0].Chain != name || listed.Retired[0].Records != 2 {
+		t.Fatalf("chains: %s", rr.Body.String())
+	}
+	rr = httptest.NewRecorder()
+	s.records(rr, httptest.NewRequest("GET", "/v1/records?agent="+url.QueryEscape(agent)+"&chain="+name, nil))
+	var retired struct {
+		Records []evidence.Token `json:"records"`
+	}
+	_ = json.Unmarshal(rr.Body.Bytes(), &retired)
+	if r := evidence.VerifyChain(retired.Records, pub, before.Measurement()); len(retired.Records) != 2 || !r.OK {
+		t.Fatalf("the retired chain is served whole and verifies: %d %s", len(retired.Records), r.Reason)
+	}
+	rr = httptest.NewRecorder()
+	s.records(rr, httptest.NewRequest("GET", "/v1/records?agent="+url.QueryEscape(agent), nil))
+	var live struct {
+		Records []evidence.Token `json:"records"`
+	}
+	_ = json.Unmarshal(rr.Body.Bytes(), &live)
+	if len(live.Records) != 1 {
+		t.Fatalf("the live chain is the new one: %d records", len(live.Records))
+	}
+	rr = httptest.NewRecorder()
+	s.attachment(rr, httptest.NewRequest("GET", "/v1/attachment?agent="+url.QueryEscape(agent)+"&step=0&name=action&chain="+name, nil))
+	if rr.Code != 200 {
+		t.Fatalf("a retired chain's attachment is served: %d %s", rr.Code, rr.Body.String())
+	}
+	rr = httptest.NewRecorder()
+	s.records(rr, httptest.NewRequest("GET", "/v1/records?agent="+url.QueryEscape(agent)+"&chain=../secrets", nil))
+	if rr.Code == 200 {
+		t.Fatal("a chain name is never a path")
+	}
+}

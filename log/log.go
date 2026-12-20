@@ -81,7 +81,74 @@ func (s *Store) Append(agent string, token evidence.Token) error {
 
 // Records of an agent, in the order written.
 func (s *Store) Records(agent string) ([]evidence.Token, error) {
-	raw, err := os.ReadFile(s.file(agent))
+	return readRecords(s.file(agent), agent)
+}
+
+// A retired chain's name: what follows the agent's file name, such as mrtd-f21e6b48. Letters,
+// digits and dashes only, so a name read from a request never leaves the store directory.
+var retiredName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,63}$`)
+
+// Retire moves an agent's chain aside: the log becomes <agent>.jsonl.<name> and its
+// attachments <agent>.<name>/, nothing is deleted, and the next Append starts a new chain at
+// step 0. The retired chain still verifies on its own, under the measurement it was judged
+// under. A name already taken is refused rather than overwritten.
+func (s *Store) Retire(agent, name string) error {
+	if !retiredName.MatchString(name) {
+		return fmt.Errorf("a retired chain's name is letters, digits and dashes, not %q", name)
+	}
+	if _, err := os.Stat(s.file(agent) + "." + name); err == nil {
+		return fmt.Errorf("the evidence log for %s already has a retired chain %s", agent, name)
+	}
+	if _, err := os.Stat(s.agentDir(agent) + "." + name); err == nil {
+		return fmt.Errorf("the attachments of %s already have a retired chain %s", agent, name)
+	}
+	if err := os.Rename(s.file(agent), s.file(agent)+"."+name); err != nil {
+		return err
+	}
+	if err := os.Rename(s.agentDir(agent), s.agentDir(agent)+"."+name); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if d, err := os.Open(s.Dir); err == nil {
+		_ = d.Sync()
+		d.Close()
+	}
+	return nil
+}
+
+// Retired names the chains of an agent that were moved aside, sorted.
+func (s *Store) Retired(agent string) ([]string, error) {
+	matches, err := filepath.Glob(s.file(agent) + ".*")
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, m := range matches {
+		if name := strings.TrimPrefix(m, s.file(agent)+"."); retiredName.MatchString(name) {
+			out = append(out, name)
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+// RetiredRecords are the records of a retired chain, in the order written.
+func (s *Store) RetiredRecords(agent, name string) ([]evidence.Token, error) {
+	if !retiredName.MatchString(name) {
+		return nil, fmt.Errorf("no retired chain %q", name)
+	}
+	return readRecords(s.file(agent)+"."+name, agent)
+}
+
+// RetiredAttachment reads material beside a record of a retired chain; nil when there is none.
+func (s *Store) RetiredAttachment(agent, name string, step int, kind string, into any) (bool, error) {
+	if !retiredName.MatchString(name) {
+		return false, fmt.Errorf("no retired chain %q", name)
+	}
+	return readAttachment(filepath.Join(s.agentDir(agent)+"."+name, kind, strconv.Itoa(step)+".json"), into)
+}
+
+func readRecords(path, agent string) ([]evidence.Token, error) {
+	raw, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
@@ -292,7 +359,11 @@ func (s *Store) Attach(agent string, step int, name string, data any) error {
 
 // Attachment reads material beside a record; nil when there is none.
 func (s *Store) Attachment(agent string, step int, name string, into any) (bool, error) {
-	raw, err := os.ReadFile(filepath.Join(s.agentDir(agent), name, strconv.Itoa(step)+".json"))
+	return readAttachment(filepath.Join(s.agentDir(agent), name, strconv.Itoa(step)+".json"), into)
+}
+
+func readAttachment(path string, into any) (bool, error) {
+	raw, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
